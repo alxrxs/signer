@@ -81,10 +81,9 @@ enum Keychain {
         return try? Certificate(der: SecCertificateCopyData(secCertificate) as Data)
     }
 
-    /// The private key for `certificate`; macOS asks for the PIN (showing `reason`) when it is used.
-    static func privateKey(for certificate: Certificate, reason: String) throws -> SecKey {
-        let context = LAContext()
-        context.localizedReason = reason
+    /// The private key for `certificate`; macOS asks for the PIN when it is used, unless `context` is
+    /// already authenticated.
+    static func privateKey(for certificate: Certificate, context: LAContext) throws -> SecKey {
         for item in items(kSecClassIdentity, context: context) {
             guard self.certificate(of: item) == certificate, let ref = item[kSecValueRef as String] else { continue }
             var key: SecKey?
@@ -104,7 +103,7 @@ struct KeychainSigner: DigestSigner, @unchecked Sendable {  // SecKey is thread-
 
     init(certificate: Certificate, reason: String) throws {
         self.certificate = certificate
-        key = try Keychain.privateKey(for: certificate, reason: reason)
+        key = try PINSession.shared.key(for: certificate, reason: reason)
     }
 
     func sign(digest: Data, algorithm: DigestAlgorithm) async throws -> Data {
@@ -124,9 +123,11 @@ struct KeychainSigner: DigestSigner, @unchecked Sendable {  // SecKey is thread-
             DispatchQueue.global(qos: .userInitiated).async {
                 var error: Unmanaged<CFError>?
                 if let signature = SecKeyCreateSignature(self.key, secAlgorithm, digest as CFData, &error) as Data? {
+                    PINSession.shared.signed(with: self.key)
                     continuation.resume(returning: signature)
                     return
                 }
+                PINSession.shared.end()
                 let nsError = error?.takeRetainedValue() as Error? as NSError?
                 if let nsError, Self.isCancellation(nsError) {
                     continuation.resume(throwing: SigningCancelled())
@@ -154,7 +155,10 @@ final class TokenMonitor: @unchecked Sendable {
     init(changed: @escaping @Sendable () -> Void) {
         watcher.setInsertionHandler { [weak self] tokenID in
             changed()
-            self?.watcher.addRemovalHandler({ _ in changed() }, forTokenID: tokenID)
+            self?.watcher.addRemovalHandler({ _ in
+                PINSession.shared.end()
+                changed()
+            }, forTokenID: tokenID)
         }
     }
 }

@@ -113,6 +113,20 @@ struct CertificateSection: View {
                 }
             }
             CertificateCard(token: token)
+            Toggle("Don't ask for the PIN again for 30 minutes", isOn: $model.keepsPINSession)
+                .toggleStyle(.checkbox)
+                .disabled(model.isWorking)
+            if let end = model.pinSessionEnd {
+                HStack {
+                    Label("PIN not needed until \(end.formatted(date: .omitted, time: .shortened))", systemImage: "lock.open")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Lock now") { model.endPINSession() }
+                        .controlSize(.small)
+                        .disabled(model.isWorking)
+                }
+                .font(.callout)
+            }
         } else {
             VStack(alignment: .leading, spacing: 6) {
                 Label(model.isScanning ? "Looking for cards and tokens…" : "No card or token found",

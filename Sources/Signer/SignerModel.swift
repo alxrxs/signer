@@ -69,7 +69,43 @@ final class SignerModel {
         refreshCertificates()
     }
 
+    private static let keepsPINSessionKey = "keepsPINSession"
+
+    /// Whether the PIN is asked once per session instead of at every signature. Off unless the user turns it on.
+    var keepsPINSession = UserDefaults.standard.bool(forKey: SignerModel.keepsPINSessionKey) {
+        didSet {
+            UserDefaults.standard.set(keepsPINSession, forKey: Self.keepsPINSessionKey)
+            if !keepsPINSession { endPINSession() }
+        }
+    }
+
+    /// When the remembered PIN session ends; nil if the next signature asks for the PIN.
+    var pinSessionEnd: Date?
+    private var pinTimer: Task<Void, Never>?
+
+    /// Shows the session's state and closes it on time.
+    func refreshPINSession() {
+        pinTimer?.cancel()
+        pinSessionEnd = keepsPINSession ? PINSession.shared.expires : nil
+        guard let end = pinSessionEnd else { return }
+        pinTimer = Task { [weak self] in
+            // Short steps on the wall clock: one long sleep would pause while the Mac sleeps.
+            // A signature that is under way may finish first.
+            while Date.now < end || self?.isWorking == true {
+                try? await Task.sleep(for: .seconds(min(5, max(0.1, end.timeIntervalSinceNow))))
+                if Task.isCancelled { return }
+            }
+            self?.endPINSession()
+        }
+    }
+
+    func endPINSession() {
+        PINSession.shared.end()
+        refreshPINSession()
+    }
+
     func refreshCertificates() {
+        refreshPINSession()
         isScanning = true
         Task {
             let found = await Task.detached(priority: .userInitiated) { Keychain.tokenCertificates() }.value
@@ -181,9 +217,13 @@ final class SignerModel {
         let level = self.level
         let original = document.data
         let reasonText = "sign “\(document.name)”"
+        let pinNeeded = !PINSession.shared.isOpen(for: token.certificate)
         phase = .working("Preparing…")
 
         Task {
+            defer {
+                if keepsPINSession, PINSession.shared.expires != nil { refreshPINSession() } else { endPINSession() }
+            }
             do {
                 let signer = try KeychainSigner(certificate: token.certificate, reason: reasonText)
                 let pinName = token.pinName
@@ -195,7 +235,7 @@ final class SignerModel {
                     ) { stage in
                         let text = switch stage {
                         case .preparing: "Preparing…"
-                        case .waitingForSigner: "Enter your \(pinName) in the macOS dialog…"
+                        case .waitingForSigner: pinNeeded ? "Enter your \(pinName) in the macOS dialog…" : "Signing…"
                         case .timestamping: "Getting a timestamp…"
                         case .collectingValidationData: "Collecting revocation data…"
                         case .archiveTimestamp: "Adding the archive timestamp…"
